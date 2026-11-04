@@ -86,6 +86,13 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 
+/*
+ * Defined in target/arm/gdbstub.c, which (unlike this file) is compiled as
+ * target-specific code and so can legally touch ARMCPRegInfo/cp_regs. See
+ * the call site in gem5_dump_registers() below for why this is needed.
+ */
+extern bool gem5_arm_read_cntvct_el0(CPUState *cs, uint64_t *out);
+
 const unsigned int postcopy_ram_discard_version;
 
 // Defined in vl.c.
@@ -3103,6 +3110,33 @@ static bool gem5_dump_registers(const char *gem_dir, Error **errp)
                         }
                     }
                 }
+            }
+        }
+
+        /*
+         * CNTVCT_EL0 (the live virtual counter) never appears in `regs`
+         * above: gdb_get_registers_qdict() only enumerates registers whose
+         * ARMCPRegInfo lacks ARM_CP_NO_RAW (target/arm/gdbstub.c), and
+         * CNTVCT_EL0 is deliberately flagged ARM_CP_NO_RAW | ARM_CP_IO
+         * (target/arm/helper.c) because QEMU treats it as computed-on-read
+         * from the virtual clock, not independently-stored state -- but
+         * that flag only gates enumeration, not direct lookup-by-key.
+         * gem5_arm_read_cntvct_el0() (target/arm/gdbstub.c) looks it up the
+         * same way arm_gdb_get_sysreg() does for any other
+         * dynamically-registered sysreg, and calls read_raw_cp_reg(), which
+         * falls back to ri->readfn() (gt_virt_cnt_read) for registers with
+         * no raw field -- exactly what we want here. Without this, gem5's
+         * checkpoint converter has no source for the live counter value at
+         * all and has to substitute the comparator (CNTV_CVAL_EL0) instead.
+         * This file is target-independent "common" code, so the actual
+         * ARMCPRegInfo/cp_regs lookup has to live on the target/arm side.
+         */
+        {
+            uint64_t cntvct;
+            if (gem5_arm_read_cntvct_el0(cpu, &cntvct)) {
+                char cntvct_buf[20];
+                snprintf(cntvct_buf, sizeof(cntvct_buf), "0x%016" PRIx64, cntvct);
+                qdict_put_str(regs, "CNTVCT_EL0", cntvct_buf);
             }
         }
 
