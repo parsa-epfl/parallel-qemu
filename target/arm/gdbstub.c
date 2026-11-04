@@ -237,6 +237,35 @@ static int mve_gdb_set_reg(CPUARMState *env, uint8_t *buf, int reg)
  * We return the number of bytes copied
  */
 
+/*
+ * CNTVCT_EL0 is flagged ARM_CP_NO_RAW (it's computed on read from the
+ * virtual clock, not independently-stored state -- see its ARMCPRegInfo
+ * entry in helper.c), so it's excluded from gdb_get_registers_qdict()'s
+ * normal enumeration. migration/savevm.c's gem5 checkpoint dump wants the
+ * live value anyway: without it, gem5 has no source for the real counter
+ * and has to substitute the comparator (CNTV_CVAL_EL0) instead, which
+ * makes a restored checkpoint's timer look like it's about to fire. Look
+ * CNTVCT_EL0 up directly by its encoding key -- the same primitive
+ * arm_gdb_get_sysreg() above uses for any other dynamically-registered
+ * sysreg -- and call read_raw_cp_reg(), which falls back to ri->readfn()
+ * (gt_virt_cnt_read) for a register with no raw field. NO_RAW only gates
+ * enumeration, not lookup-by-key, so this works regardless of that flag.
+ * migration/savevm.c is target-independent "common" code and can't touch
+ * ARMCPRegInfo/cp_regs directly, hence this little target/arm-side shim.
+ */
+bool gem5_arm_read_cntvct_el0(CPUState *cs, uint64_t *out)
+{
+    ARMCPU *cpu = ARM_CPU(cs);
+    uint32_t key = ENCODE_AA64_CP_REG(CP_REG_ARM64_SYSREG_CP, 14, 0, 3, 3, 2);
+    const ARMCPRegInfo *ri = get_arm_cp_reginfo(cpu->cp_regs, key);
+
+    if (!ri) {
+        return false;
+    }
+    *out = read_raw_cp_reg(&cpu->env, ri);
+    return true;
+}
+
 static int arm_gdb_get_sysreg(CPUARMState *env, GByteArray *buf, int reg)
 {
     ARMCPU *cpu = env_archcpu(env);
