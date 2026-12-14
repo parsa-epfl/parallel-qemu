@@ -96,6 +96,10 @@ uint64_t qemu_plugin_read_cpsr(void) {
   CPUState *cpu = current_cpu;
   g_assert(cpu != NULL);
 
+  // cpsr_read() is the AArch32 view: in AArch64 state, its mode field is stale.
+  if (is_a64(cpu->env_ptr)) {
+    return pstate_read(cpu->env_ptr);
+  }
   return (uint64_t)cpsr_read(cpu->env_ptr);
 }
 

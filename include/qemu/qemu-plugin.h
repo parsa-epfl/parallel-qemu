@@ -706,7 +706,7 @@ PF_API AARCH64_ONLY_API uint64_t qemu_plugin_read_sctlr_el1(void);
 
 /**
  * qemu_plugin_read_cpsr - returns the value of CPSR (Current Program Status
- * Register). In AArch64 this is the PSTATE assembled from its cached fields.
+ * Register). In AArch64 state this is PSTATE, in the SPSR_ELx format.
  *
  * This function can be only called from threads that run a vCPU. Otherwise, it
  * will trigger assertion failure.
