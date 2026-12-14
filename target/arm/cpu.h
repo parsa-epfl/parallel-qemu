@@ -887,6 +887,7 @@ struct ArchCPU {
     DynamicGDBXMLInfo dyn_svereg_xml;
     DynamicGDBXMLInfo dyn_m_systemreg_xml;
     DynamicGDBXMLInfo dyn_m_secextreg_xml;
+    DynamicGDBXMLInfo dyn_qflexreg_xml;      /* QFlex: extra system registers */
 
     /* Timers used by the generic (architected) timer */
     QEMUTimer *gt_timer[NUM_GTIMERS];
@@ -1114,6 +1115,9 @@ struct ArchCPU {
 
     /* Generic timer counter frequency, in Hz */
     uint64_t gt_cntfrq_hz;
+
+    /* QFlex: path of the id-overrides file, NULL if none */
+    char *id_overrides;
 };
 
 unsigned int gt_cntfrq_period_ns(ARMCPU *cpu);
