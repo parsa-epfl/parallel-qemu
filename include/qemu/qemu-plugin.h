@@ -936,12 +936,27 @@ PF_API uint64_t qemu_plugin_get_vcpu_vtime(uint32_t cpu_idx);
 // } qemu_per_cpu_exchangable_state_t;
 
 
+/*
+ * A TLB invalidation, as the guest asked for it (Arm TLBI):
+ *  - ALL: every entry (VMALLE1, ALLE1);
+ *  - BY_ASID: the non-global entries of the ASID (ASIDE1);
+ *  - BY_VPN: the pages, for every ASID (VAAE1, VAALE1, RVAAE1, RVAALE1);
+ *  - BY_ASID_AND_VPN: the pages, for the ASID and global entries (VAE1,
+ *    VALE1, RVAE1, RVALE1).
+ * The callback is called on the thread of each vCPU whose TLB is concerned:
+ * for an Inner or Outer Shareable TLBI, every vCPU, the others through
+ * async_run_on_cpu(). For a range TLBI, bits 9:8 of the mode hold the TTL
+ * level hint (QEMU_PLUGIN_TLB_FLUSH_TTL_SHIFT; 0: no hint), with which gem5
+ * removes only the entries of that level.
+ */
 enum qemu_plugin_tlb_flush_type_t {
   QEMU_PLUGIN_TLB_FLUSH_ALL = 0,
   QEMU_PLUGIN_TLB_FLUSH_BY_ASID = 1,
   QEMU_PLUGIN_TLB_FLUSH_BY_VPN = 2,
   QEMU_PLUGIN_TLB_FLUSH_BY_ASID_AND_VPN = 3,
+  QEMU_PLUGIN_TLB_FLUSH_TTL_MASK = 3 << 8,
 };
+#define QEMU_PLUGIN_TLB_FLUSH_TTL_SHIFT 8
 
 typedef void (*qemu_plugin_flushing_local_tlb_t)(
     uint32_t vcpu_idx,

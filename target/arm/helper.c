@@ -485,6 +485,91 @@ static bool tlb_force_broadcast(CPUARMState *env)
     return arm_current_el(env) == 1 && (arm_hcr_el2_eff(env) & HCR_FB);
 }
 
+/*
+ * QFlex: tell the plugin (WormCache) about a TLB invalidation, with the
+ * meaning the architecture gives it (see qemu_plugin_tlb_flush_type_t).
+ * QEMU's own TLB has no ASIDs, so QEMU flushes more than this; the plugin
+ * models a TLB with ASIDs, like gem5.
+ *
+ * A broadcast TLBI concerns every vCPU. The plugin's TLB of a vCPU is only
+ * touched by that vCPU's thread, so the other vCPUs get the report through
+ * async_run_on_cpu(), as QEMU does for its own TLB (flush_all_helper()). This
+ * costs one small allocation per vCPU and broadcast TLBI, nothing per
+ * instruction.
+ */
+typedef struct QflexTlbiReport {
+    uint32_t mode;
+    uint64_t asid;
+    uint64_t vpn;
+    uint64_t pages;
+} QflexTlbiReport;
+
+static void qflex_tlbi_report_work(CPUState *cpu, run_on_cpu_data data)
+{
+    QflexTlbiReport *r = data.host_ptr;
+
+    if (pf_flushing_local_tlb_cb != NULL) {
+        pf_flushing_local_tlb_cb(cpu->cpu_index,
+                                 (enum qemu_plugin_tlb_flush_type_t)r->mode,
+                                 r->asid, r->vpn, r->pages);
+    }
+    g_free(r);
+}
+
+static void qflex_report_tlbi(CPUARMState *env, bool broadcast, uint32_t mode,
+                              uint64_t asid, uint64_t vpn, uint64_t pages)
+{
+    CPUState *src = env_cpu(env);
+    CPUState *cpu;
+
+    if (pf_flushing_local_tlb_cb == NULL) {
+        return;
+    }
+    assert(current_cpu == src);
+    pf_flushing_local_tlb_cb(src->cpu_index,
+                             (enum qemu_plugin_tlb_flush_type_t)mode,
+                             asid, vpn, pages);
+    if (!broadcast) {
+        return;
+    }
+    CPU_FOREACH(cpu) {
+        if (cpu != src) {
+            QflexTlbiReport *r = g_new(QflexTlbiReport, 1);
+
+            *r = (QflexTlbiReport) { mode, asid, vpn, pages };
+            async_run_on_cpu(cpu, qflex_tlbi_report_work, RUN_ON_CPU_HOST_PTR(r));
+        }
+    }
+}
+
+/* The ASID operand of a TLBI (Xt bits 63:48), 8 bits if TCR_EL1.AS is 0. */
+static uint64_t qflex_tlbi_asid(CPUARMState *env, uint64_t value)
+{
+    uint64_t asid = extract64(value, 48, 16);
+
+    if (!extract64(env->cp15.tcr_el[1], 36, 1)) {
+        asid &= 0xff;
+    }
+    return asid;
+}
+
+/*
+ * TLBI ASIDE1 (opc2 2) shares its handler with VMALLE1 (opc2 0), and
+ * VAAE1/VAALE1 (all ASIDs, opc2 3 and 7) with VAE1/VALE1 (opc2 1 and 5);
+ * the same holds for the range forms. Bit 1 of opc2 tells them apart.
+ */
+static uint32_t qflex_tlbi_all_or_asid(const ARMCPRegInfo *ri)
+{
+    return ri->opc2 == 2 ? QEMU_PLUGIN_TLB_FLUSH_BY_ASID
+                         : QEMU_PLUGIN_TLB_FLUSH_ALL;
+}
+
+static uint32_t qflex_tlbi_va_mode(const ARMCPRegInfo *ri)
+{
+    return (ri->opc2 & 2) ? QEMU_PLUGIN_TLB_FLUSH_BY_VPN
+                          : QEMU_PLUGIN_TLB_FLUSH_BY_ASID_AND_VPN;
+}
+
 static void tlbiall_write(CPUARMState *env, const ARMCPRegInfo *ri,
                           uint64_t value)
 {
@@ -4711,10 +4796,8 @@ static void tlbi_aa64_vmalle1is_write(CPUARMState *env, const ARMCPRegInfo *ri,
     CPUState *cs = env_cpu(env);
     int mask = vae1_tlbmask(env);
 
-    if (pf_flushing_local_tlb_cb != NULL) {
-      assert(current_cpu == cs);
-      pf_flushing_local_tlb_cb(current_cpu->cpu_index, QEMU_PLUGIN_TLB_FLUSH_ALL, 0, 0, 0);
-    }
+    qflex_report_tlbi(env, true, qflex_tlbi_all_or_asid(ri),
+                      qflex_tlbi_asid(env, value), 0, 0);
 
     tlb_flush_by_mmuidx_all_cpus_synced(cs, mask);
 }
@@ -4725,10 +4808,8 @@ static void tlbi_aa64_vmalle1_write(CPUARMState *env, const ARMCPRegInfo *ri,
     CPUState *cs = env_cpu(env);
     int mask = vae1_tlbmask(env);
 
-    if (pf_flushing_local_tlb_cb != NULL) {
-      assert(current_cpu == cs);
-      pf_flushing_local_tlb_cb(current_cpu->cpu_index, QEMU_PLUGIN_TLB_FLUSH_ALL, 0, 0, 0);
-    }
+    qflex_report_tlbi(env, tlb_force_broadcast(env), qflex_tlbi_all_or_asid(ri),
+                      qflex_tlbi_asid(env, value), 0, 0);
 
     if (tlb_force_broadcast(env)) {
         tlb_flush_by_mmuidx_all_cpus_synced(cs, mask);
@@ -4751,10 +4832,7 @@ static void tlbi_aa64_alle1_write(CPUARMState *env, const ARMCPRegInfo *ri,
     CPUState *cs = env_cpu(env);
     int mask = alle1_tlbmask(env);
 
-    if (pf_flushing_local_tlb_cb != NULL) {
-      assert(current_cpu == cs);
-      pf_flushing_local_tlb_cb(current_cpu->cpu_index, QEMU_PLUGIN_TLB_FLUSH_ALL, 0, 0, 0);
-    }
+    qflex_report_tlbi(env, false, QEMU_PLUGIN_TLB_FLUSH_ALL, 0, 0, 0);
 
     tlb_flush_by_mmuidx(cs, mask);
 }
@@ -4783,10 +4861,7 @@ static void tlbi_aa64_alle1is_write(CPUARMState *env, const ARMCPRegInfo *ri,
     CPUState *cs = env_cpu(env);
     int mask = alle1_tlbmask(env);
 
-    if (pf_flushing_local_tlb_cb != NULL) {
-      assert(current_cpu == cs);
-      pf_flushing_local_tlb_cb(current_cpu->cpu_index, QEMU_PLUGIN_TLB_FLUSH_ALL, 0, 0, 0);
-    }
+    qflex_report_tlbi(env, true, QEMU_PLUGIN_TLB_FLUSH_ALL, 0, 0, 0);
 
     tlb_flush_by_mmuidx_all_cpus_synced(cs, mask);
 }
@@ -4846,16 +4921,8 @@ static void tlbi_aa64_vae1is_write(CPUARMState *env, const ARMCPRegInfo *ri,
     uint64_t pageaddr = sextract64(value << 12, 0, 56);
     int bits = vae1_tlbbits(env, pageaddr);
 
-    if (pf_flushing_local_tlb_cb != NULL) {
-      assert(current_cpu == cs);
-      pf_flushing_local_tlb_cb(
-        current_cpu->cpu_index,
-        QEMU_PLUGIN_TLB_FLUSH_BY_VPN,
-        0,
-        pageaddr >> 12,
-        1
-      );
-    }
+    qflex_report_tlbi(env, true, qflex_tlbi_va_mode(ri),
+                      qflex_tlbi_asid(env, value), pageaddr >> 12, 1);
 
     tlb_flush_page_bits_by_mmuidx_all_cpus_synced(cs, pageaddr, mask, bits);
 }
@@ -4874,16 +4941,8 @@ static void tlbi_aa64_vae1_write(CPUARMState *env, const ARMCPRegInfo *ri,
     uint64_t pageaddr = sextract64(value << 12, 0, 56);
     int bits = vae1_tlbbits(env, pageaddr);
 
-    if (pf_flushing_local_tlb_cb != NULL) {
-      assert(current_cpu == cs);
-      pf_flushing_local_tlb_cb(
-        current_cpu->cpu_index,
-        QEMU_PLUGIN_TLB_FLUSH_BY_VPN,
-        0,
-        pageaddr >> 12,
-        1
-      );
-    }
+    qflex_report_tlbi(env, tlb_force_broadcast(env), qflex_tlbi_va_mode(ri),
+                      qflex_tlbi_asid(env, value), pageaddr >> 12, 1);
 
     if (tlb_force_broadcast(env)) {
         tlb_flush_page_bits_by_mmuidx_all_cpus_synced(cs, pageaddr, mask, bits);
@@ -5030,17 +5089,6 @@ static void do_rvae_write(CPUARMState *env, uint64_t value,
     range = tlbi_aa64_get_range(env, one_idx, value);
     bits = tlbbits_for_regime(env, one_idx, range.base);
 
-    if (pf_flushing_local_tlb_cb != NULL) {
-      assert(current_cpu == env_cpu(env));
-      pf_flushing_local_tlb_cb(
-        current_cpu->cpu_index,
-        QEMU_PLUGIN_TLB_FLUSH_BY_VPN,
-        0,
-        range.base >> 12,
-        range.length >> 12
-      );
-    }
-
     if (synced) {
         tlb_flush_range_by_mmuidx_all_cpus_synced(env_cpu(env),
                                                   range.base,
@@ -5051,6 +5099,29 @@ static void do_rvae_write(CPUARMState *env, uint64_t value,
         tlb_flush_range_by_mmuidx(env_cpu(env), range.base,
                                   range.length, idxmap, bits);
     }
+}
+
+/* QFlex: report an EL1&0 range TLBI (RVAE1, RVAAE1, RVALE1, RVAALE1). */
+static void qflex_report_rvae1(CPUARMState *env, const ARMCPRegInfo *ri,
+                               uint64_t value, bool broadcast)
+{
+    int idxmap = vae1_tlbmask(env);
+    ARMMMUIdx one_idx = ARM_MMU_IDX_A | ctz32(idxmap);
+    TLBIRange range;
+
+    if (pf_flushing_local_tlb_cb == NULL) {
+        return;
+    }
+    range = tlbi_aa64_get_range(env, one_idx, value);
+    if (range.length == 0) {
+        return;                 /* granule not in use: no effect */
+    }
+    /* TTL (Xt bits 38:37): the level of the entries to invalidate, 0: any. */
+    qflex_report_tlbi(env, broadcast,
+                      qflex_tlbi_va_mode(ri) |
+                      extract64(value, 37, 2) << QEMU_PLUGIN_TLB_FLUSH_TTL_SHIFT,
+                      qflex_tlbi_asid(env, value), range.base >> 12,
+                      range.length >> 12);
 }
 
 static void tlbi_aa64_rvae1_write(CPUARMState *env,
@@ -5064,8 +5135,7 @@ static void tlbi_aa64_rvae1_write(CPUARMState *env,
      * flush-last-level-only.
      */
 
-     // TODO: Add instrumentation.
-
+    qflex_report_rvae1(env, ri, value, tlb_force_broadcast(env));
     do_rvae_write(env, value, vae1_tlbmask(env),
                   tlb_force_broadcast(env));
 }
@@ -5082,8 +5152,7 @@ static void tlbi_aa64_rvae1is_write(CPUARMState *env,
      * shareable specific flushes.
      */
 
-    // TODO: Add instrumentation.
-
+    qflex_report_rvae1(env, ri, value, true);
     do_rvae_write(env, value, vae1_tlbmask(env), true);
 }
 
